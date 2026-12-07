@@ -8,7 +8,8 @@ the only difference, and it is why this is a separate folder.
 index.html   the whole UI (one textarea, Enter speaks)
 vendor/      onnxruntime 1.18.0, SIMD and SIMD+threaded wasm
 phonemize/   Piper's espeak-ng phonemizer (wasm + 18 MB data)
-voice/       en_GB-alba-medium.onnx (60 MB)
+voice/       the voice, split into three parts under 25 MiB each
+split-model.mjs  cuts a full .onnx into those parts
 _headers     COOP + COEP, read by Cloudflare Pages and Netlify
 server.mjs   local server that sends the same headers
 run.bat      double-click to run locally
@@ -32,16 +33,34 @@ Open the site and check `crossOriginIsolated` is `true` in the console. If it is
 `false`, `_headers` did not arrive — confirm it sits at the deploy root, is
 spelled exactly that, and has no `.txt` extension.
 
-## The 60 MB model does not fit on Pages
+## Fitting Pages' 25 MiB per-file cap
 
-Cloudflare Pages caps a single asset at **25 MiB**. `voice/en_GB-alba-medium.onnx`
-is 60 MB, so the deploy is rejected until that file is dealt with. Two options:
+Cloudflare Pages rejects any single asset over **25 MiB**, and the voice is
+60 MB. So the model is stored as three consecutive byte ranges —
+`en_GB-alba-medium.onnx.part0/.part1/.part2`, 20.09 MiB each — and `index.html`
+fetches them in parallel and joins them before handing the bytes to
+onnxruntime. Concatenated they are the original file byte for byte (verified,
+same SHA-256), so the voice is unchanged and nothing is re-encoded.
 
-- **R2** — put the model in a public bucket (with CORS), fetch it from there.
-  `piperalbaweb` already lives on GitHub, so the repo is a fine host for
-  everything except this file.
-- **Quantize** — int8 takes the model to roughly 16–20 MB, which fits. Voice
-  gets slightly rougher; it is the only way to keep the site self-contained.
+Regenerate the parts from a full `.onnx`:
+
+```
+node split-model.mjs voice/en_GB-alba-medium.onnx 3
+```
+
+The untouched 60 MB original lives in the `piperalbaweb` repo if you need it
+back. If a future voice pushes a part over 25 MiB, raise the number in both
+places: `split-model.mjs` and `MODEL_PARTS` in `index.html`.
+
+Alternatives if the split ever gets awkward:
+
+- **R2** — public bucket with CORS, model fetched from there; keeps one file.
+- **Quantize** — int8 takes the voice to ~16–20 MB, no split, slightly rougher
+  voice.
+
+The service worker caches the parts, so repeat visits do not re-download the
+60 MB; older caches (`alba-v1`, which held the single-file model) are deleted on
+activate.
 
 ## Threads
 

@@ -69,7 +69,11 @@
   <script src="phonemize/piper_phonemize.js"></script>
   <script src="vendor/ort.min.js"></script>
   <script>
+    // Cloudflare Pages refuses any single asset over 25 MiB and the voice is
+    // 60 MB, so it is stored as consecutive byte ranges and stitched back
+    // together here. Concatenated they are the exact model file.
     const MODEL = "voice/en_GB-alba-medium.onnx";
+    const MODEL_PARTS = 3;
     const CONFIG = "voice/en_GB-alba-medium.onnx.json";
 
     const input = document.querySelector("#text");
@@ -180,13 +184,37 @@
       });
     }
 
-    async function fetchVoice() {
-      const cache = "caches" in window ? await caches.open("alba-v1") : null;
-      const saved = cache ? await cache.match(MODEL) : null;
-      if (saved) return saved;
-      const response = await fetch(MODEL);
-      if (cache && response.ok) await cache.put(MODEL, response.clone());
-      return response;
+    async function fetchModel() {
+      const urls = Array.from({ length: MODEL_PARTS }, (_, i) => `${MODEL}.part${i}`);
+      const responses = await Promise.all(urls.map((url) => fetch(url)));
+      responses.forEach((response, i) => {
+        if (!response.ok) throw new Error(`Model part ${i} failed (${response.status})`);
+      });
+
+      const total = responses.reduce((sum, r) => sum + (Number(r.headers.get("Content-Length")) || 0), 0);
+      let loaded = 0;
+      const buffers = await Promise.all(responses.map(async (response) => {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let size = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          size += value.byteLength;
+          loaded += value.byteLength;
+          if (total) setStatus(`Loading voice ${Math.round(loaded / total * 100)}%`);
+        }
+        const part = new Uint8Array(size);
+        let at = 0;
+        for (const chunk of chunks) { part.set(chunk, at); at += chunk.byteLength; }
+        return part;
+      }));
+
+      const model = new Uint8Array(buffers.reduce((sum, part) => sum + part.length, 0));
+      let at = 0;
+      for (const part of buffers) { model.set(part, at); at += part.length; }
+      return model;
     }
 
     async function loadVoice() {
@@ -197,22 +225,7 @@
       noiseW = config.inference.noise_w;
       espeakVoice = config.espeak.voice || espeakVoice;
 
-      const response = await fetchVoice();
-      const total = Number(response.headers.get("Content-Length")) || 0;
-      const reader = response.body.getReader();
-      const parts = [];
-      let loaded = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        parts.push(value);
-        loaded += value.byteLength;
-        if (total) setStatus(`Loading voice ${Math.round(loaded / total * 100)}%`);
-      }
-
-      const model = new Uint8Array(loaded);
-      let offset = 0;
-      for (const part of parts) { model.set(part, offset); offset += part.byteLength; }
+      const model = await fetchModel();
 
       session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
     }
