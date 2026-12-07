@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alba</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+
+  body {
+    margin: 0;
+    min-height: 100svh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #fff;
+    color: #141414;
+    font: 16px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: 24px;
+  }
+
+  main { width: min(640px, 100%); }
+
+  textarea {
+    display: block;
+    width: 100%;
+    min-height: 200px;
+    resize: none;
+    border: 1px solid #e8e8e8;
+    border-radius: 16px;
+    padding: 18px 20px;
+    font: inherit;
+    color: inherit;
+    background: #fafafa;
+  }
+  textarea:focus { outline: none; border-color: #c9c9c9; background: #fff; }
+  textarea:disabled { opacity: .5; }
+
+  #status {
+    margin: 10px 4px 0;
+    min-height: 1.4em;
+    font-size: 12px;
+    color: #8a8a8a;
+    font-variant-numeric: tabular-nums;
+  }
+  #status.error { color: #b3261e; }
+  #status.busy::after {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 1em;
+    margin-left: 3px;
+    vertical-align: -2px;
+    background: currentColor;
+    animation: blink 1.1s step-end infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+</head>
+<body>
+  <main>
+    <textarea id="text" placeholder="Type, then press Enter" disabled></textarea>
+    <p id="status" role="status">Loading voice…</p>
+  </main>
+  <audio id="player" hidden></audio>
+
+  <script src="phonemize/piper_phonemize.js"></script>
+  <script src="vendor/ort.min.js"></script>
+  <script>
+    const MODEL = "voice/en_GB-alba-medium.onnx";
+    const CONFIG = "voice/en_GB-alba-medium.onnx.json";
+
+    const input = document.querySelector("#text");
+    const statusEl = document.querySelector("#status");
+    const player = document.querySelector("#player");
+
+    // Threaded WASM needs a shared WebAssembly.Memory, which browsers only hand
+    // to cross-origin-isolated pages. The host sends COOP + COEP (see _headers),
+    // so the page is isolated before this script runs; if the headers are
+    // missing we quietly fall back to one thread instead of failing.
+    const asked = Number(new URLSearchParams(location.search).get("threads"));
+    const cores = navigator.hardwareConcurrency || 1;
+    const threads = asked > 0 ? asked : Math.min(4, Math.ceil(cores / 2));
+    ort.env.wasm.numThreads = self.crossOriginIsolated ? threads : 1;
+    ort.env.wasm.wasmPaths = "vendor/118/";
+
+    // Every onnxruntime build shipped here uses SIMD. Without it the loader
+    // fails with a wasm-fetch error that means nothing to a reader, so check
+    // first: Safari and iOS only got SIMD in 16.4.
+    const hasSimd = (() => {
+      try {
+        return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123,
+          3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+      } catch {
+        return false;
+      }
+    })();
+
+    let session = null;
+    let sampleRate = 22050;
+    let noiseScale = 0.667;
+    let noiseW = 0.8;
+    let espeakVoice = "en-gb-x-rp";
+    let phonemizer = null;
+    let lastUrl = "";
+    const phonemeLines = [];
+
+    function setStatus(message, { error = false, busy = false } = {}) {
+      statusEl.textContent = message;
+      statusEl.classList.toggle("error", error);
+      statusEl.classList.toggle("busy", busy);
+    }
+
+    function floatToWav(chunks, rate) {
+      const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+      const pcm = new Int16Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        for (let i = 0; i < chunk.length; i++) {
+          const sample = Math.max(-1, Math.min(1, chunk[i]));
+          pcm[offset++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+        }
+      }
+      const buffer = new ArrayBuffer(44 + pcm.byteLength);
+      const view = new DataView(buffer);
+      const write = (at, text) => { for (let i = 0; i < text.length; i++) view.setUint8(at + i, text.charCodeAt(i)); };
+      write(0, "RIFF");
+      view.setUint32(4, 36 + pcm.byteLength, true);
+      write(8, "WAVE");
+      write(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, rate, true);
+      view.setUint32(28, rate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      write(36, "data");
+      view.setUint32(40, pcm.byteLength, true);
+      new Int16Array(buffer, 44).set(pcm);
+      return new Blob([buffer], { type: "audio/wav" });
+    }
+
+    async function loadPhonemizer() {
+      if (phonemizer) return phonemizer;
+      setStatus("Loading voice…");
+      phonemizer = await createPiperPhonemize({
+        locateFile: (path) => `phonemize/${path}`,
+        print: (data) => phonemeLines.push(String(data)),
+        printErr: (line) => console.warn(line),
+      });
+      return phonemizer;
+    }
+
+    function phonemeIds(module, text) {
+      phonemeLines.length = 0;
+      module.callMain(["-l", espeakVoice, "--input", JSON.stringify([{ text }]), "--espeak_data", "/espeak-ng-data"]);
+      const sentences = [];
+      for (const raw of phonemeLines) {
+        const line = raw.trim();
+        if (!line.startsWith("{")) continue;
+        const parsed = JSON.parse(line);
+        if (parsed.phoneme_ids && parsed.phoneme_ids.length) sentences.push(parsed);
+      }
+      return sentences;
+    }
+
+    async function rememberVoice() {
+      if (!("serviceWorker" in navigator)) return;
+      await navigator.serviceWorker.register("sw.js");
+      if (navigator.serviceWorker.controller) return;
+      await new Promise((resolve) => {
+        const timeout = setTimeout(resolve, 4000);
+        navigator.serviceWorker.addEventListener("controllerchange", () => {
+          clearTimeout(timeout);
+          resolve();
+        }, { once: true });
+      });
+    }
+
+    async function fetchVoice() {
+      const cache = "caches" in window ? await caches.open("alba-v1") : null;
+      const saved = cache ? await cache.match(MODEL) : null;
+      if (saved) return saved;
+      const response = await fetch(MODEL);
+      if (cache && response.ok) await cache.put(MODEL, response.clone());
+      return response;
+    }
+
+    async function loadVoice() {
+      if (session) return;
+      const config = await (await fetch(CONFIG)).json();
+      sampleRate = config.audio.sample_rate;
+      noiseScale = config.inference.noise_scale;
+      noiseW = config.inference.noise_w;
+      espeakVoice = config.espeak.voice || espeakVoice;
+
+      const response = await fetchVoice();
+      const total = Number(response.headers.get("Content-Length")) || 0;
+      const reader = response.body.getReader();
+      const parts = [];
+      let loaded = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        loaded += value.byteLength;
+        if (total) setStatus(`Loading voice ${Math.round(loaded / total * 100)}%`);
+      }
+
+      const model = new Uint8Array(loaded);
+      let offset = 0;
+      for (const part of parts) { model.set(part, offset); offset += part.byteLength; }
+
+      session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
+    }
+
+    async function synthesize(text) {
+      const module = await loadPhonemizer();
+      const sentences = phonemeIds(module, text);
+      if (!sentences.length) throw new Error("Nothing to speak.");
+      const chunks = [];
+      const gap = new Float32Array(Math.round(sampleRate * 0.15));
+      for (let s = 0; s < sentences.length; s++) {
+        const ids = sentences[s].phoneme_ids;
+        const result = await session.run({
+          input: new ort.Tensor("int64", BigInt64Array.from(ids, (id) => BigInt(id)), [1, ids.length]),
+          input_lengths: new ort.Tensor("int64", BigInt64Array.from([BigInt(ids.length)]), [1]),
+          scales: new ort.Tensor("float32", Float32Array.from([noiseScale, 1, noiseW]), [3]),
+        });
+        chunks.push(result.output.data);
+        if (s < sentences.length - 1) chunks.push(gap);
+      }
+      return floatToWav(chunks, sampleRate);
+    }
+
+    async function speak() {
+      const text = input.value.trim();
+      if (!text) return;
+      input.disabled = true;
+      setStatus("", { busy: true });
+      try {
+        const blob = await synthesize(text);
+        if (lastUrl) URL.revokeObjectURL(lastUrl);
+        lastUrl = URL.createObjectURL(blob);
+        player.src = lastUrl;
+        await player.play();
+        setStatus("");
+      } catch (error) {
+        console.error(error);
+        setStatus(error.message || String(error), { error: true });
+      } finally {
+        input.disabled = false;
+        input.focus();
+      }
+    }
+
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      event.preventDefault();
+      speak();
+    });
+
+    (async () => {
+      if (!hasSimd) {
+        setStatus("This browser can't run the voice — it needs WebAssembly SIMD (Safari 16.4 or newer).", { error: true });
+        return;
+      }
+      try {
+        await rememberVoice();
+        await loadPhonemizer();
+        await loadVoice();
+        input.disabled = false;
+        setStatus("");
+        input.focus();
+      } catch (error) {
+        console.error(error);
+        setStatus(error.message || String(error), { error: true });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# Cross-origin isolation. SharedArrayBuffer — and therefore the multithreaded
+# WASM build of onnxruntime — only exists for isolated pages. Cloudflare Pages
+# and Netlify read this file; GitHub Pages cannot send custom headers at all,
+# which is why this app lives in its own folder.
+
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
